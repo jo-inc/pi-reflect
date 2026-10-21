@@ -1136,15 +1136,24 @@ export async function resolveModelAuth(
 	model: any,
 ): Promise<{ ok: true; apiKey?: string; headers?: Record<string, string> } | { ok: false; error?: string }> {
 	if (!modelRegistry) return { ok: false, error: "model registry unavailable" };
+	// Per-request headers set on the model (e.g. X-User-ID for LLM-proxy
+	// attribution/auth) are NOT returned by getApiKeyAndHeaders, which only
+	// yields provider auth headers. completeSimple does not merge them either,
+	// so carry them through here or the proxy rejects reflect calls (403).
+	const modelHeaders: Record<string, string> | undefined = model?.headers;
+	const mergeHeaders = (authHeaders?: Record<string, string>) =>
+		modelHeaders || authHeaders
+			? { ...(modelHeaders ?? {}), ...(authHeaders ?? {}) }
+			: undefined;
 	if (typeof modelRegistry.getApiKeyAndHeaders === "function") {
 		const auth = await modelRegistry.getApiKeyAndHeaders(model);
 		return auth?.ok
-			? { ok: true, apiKey: auth.apiKey, headers: auth.headers }
+			? { ok: true, apiKey: auth.apiKey, headers: mergeHeaders(auth.headers) }
 			: { ok: false, error: auth?.error };
 	}
 	if (typeof modelRegistry.getApiKey === "function") {
 		const apiKey = await modelRegistry.getApiKey(model);
-		return apiKey ? { ok: true, apiKey } : { ok: false, error: "No API key" };
+		return apiKey ? { ok: true, apiKey, headers: mergeHeaders(undefined) } : { ok: false, error: "No API key" };
 	}
 	return { ok: false, error: "unsupported model registry" };
 }
