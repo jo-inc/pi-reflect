@@ -113,19 +113,63 @@ export default function (pi: ExtensionAPI) {
 			let completed = 0;
 			let failed = 0;
 			for (const target of targets) {
-				try {
-					const run = await runReflection(target, modelRegistryRef, notify, undefined, {});
-					if (run) {
-						const history = loadHistory();
-						history.push(run);
-						saveHistory(history);
-						completed++;
-					} else {
-						failed++;
+				// Backfill: a scheduled run normally only reflects on the single
+				// sourceDate (today - lookbackDays). If the machine was asleep or pi
+				// was not running on a prior morning, that day's sessions would be
+				// skipped forever. For default pi-session targets, catch up any
+				// missed days within a bounded window, oldest first, then the normal day.
+				const BACKFILL_WINDOW = 7;
+				const usesSessions =
+					(!target.transcripts || target.transcripts.length === 0) &&
+					(!target.transcriptSource || target.transcriptSource.type === "pi-sessions");
+
+				let sourceDates: string[] = [];
+				if (usesSessions) {
+					const available = new Set(getAvailableSessionDates());
+					const history = loadHistory();
+					const done = new Set(
+						history
+							.filter((r) => r.targetPath === resolvePath(target.path))
+							.map((r) => r.sourceDate),
+					);
+					for (let i = BACKFILL_WINDOW - 1; i >= 0; i--) {
+						const d = new Date();
+						d.setDate(d.getDate() - target.lookbackDays - i);
+						const ds = d.toISOString().slice(0, 10);
+						if (!done.has(ds) && available.has(ds)) sourceDates.push(ds);
 					}
-				} catch (error) {
-					failed++;
-					notify(`${targetLabel(target.path)} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+					if (sourceDates.length > 1) {
+						notify(`Backfilling ${sourceDates.length} unprocessed day(s): ${sourceDates.join(", ")}`, "info");
+					}
+				}
+
+				// Fall back to a single normal run for non-session targets or when
+				// nothing is pending (runReflection's own dedup still applies).
+				if (sourceDates.length === 0) sourceDates = [""];
+
+				for (const sourceDate of sourceDates) {
+					try {
+						const opts: Parameters<typeof runReflection>[4] = {};
+						if (sourceDate) {
+							opts.sourceDateOverride = sourceDate;
+							opts.transcriptsOverride = await collectTranscriptsForDate(
+								sourceDate,
+								target.maxSessionBytes,
+							);
+						}
+						const run = await runReflection(target, modelRegistryRef, notify, undefined, opts);
+						if (run) {
+							const history = loadHistory();
+							history.push(run);
+							saveHistory(history);
+							completed++;
+						} else {
+							failed++;
+						}
+					} catch (error) {
+						failed++;
+						notify(`${targetLabel(target.path)} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+					}
 				}
 			}
 			if (targets.length > 1) {
