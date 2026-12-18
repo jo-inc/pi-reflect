@@ -2,14 +2,15 @@
  * Reflect — Self-improving behavioral files for pi coding agents.
  *
  * Commands:
- *   /reflect [path]      — Run reflection on a file (or configured default)
+ *   /reflect [path]      — Run reflection on a file (or the configured targets)
  *   /reflect-config      — Show/edit reflection configuration
  *   /reflect-history     — Show recent reflection runs
  *   /reflect-stats       — Show impact metrics (correction rate trend + rule recidivism)
  *   /reflect-backfill    — Backfill stats for all historical session dates
  *
  * Headless execution for cron/launchd:
- *   pi -p --no-session "/reflect /path/to/AGENTS.md"
+ *   pi -p --no-session "/reflect /path/to/AGENTS.md"   (one file)
+ *   pi -p --no-session "/reflect"                      (every configured target)
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -33,6 +34,7 @@ import {
 	saveHistory,
 	resolvePath,
 	runReflection,
+	unattendedTargets,
 	collectTranscriptsForDate,
 	getAvailableSessionDates,
 	computeFileMetrics,
@@ -100,7 +102,9 @@ export default function (pi: ExtensionAPI) {
 						targets = [chosenTarget];
 					}
 				} else {
-					targets = [config.targets[0]];
+					// No one to ask (a scheduled or headless run): reflect on every
+					// configured target, not just the first one.
+					targets = unattendedTargets(config.targets);
 				}
 			}
 

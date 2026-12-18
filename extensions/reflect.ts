@@ -165,6 +165,16 @@ export function computeFileMetrics(content: string): { chars: number; words: num
 
 // --- Config ---
 
+/**
+ * Targets for a `/reflect` run with no path and no UI to ask which one: a
+ * scheduled or headless run. Every configured target is reflected on, in the
+ * order it is listed. (Previously only the first target ran, so the others
+ * were never reviewed by an unattended schedule.)
+ */
+export function unattendedTargets(configured: ReflectTarget[]): ReflectTarget[] {
+	return [...configured];
+}
+
 export function loadConfig(): ReflectConfig {
 	try {
 		const raw = fs.readFileSync(CONFIG_FILE, "utf-8");
