@@ -31,7 +31,7 @@ Requires pi with an LLM API key configured. Each run makes one LLM call (~$0.05â
 
 ```
 /reflect ./AGENTS.md        # run reflection on a file
-/reflect                    # use saved default target
+/reflect                    # use saved targets (asks which one; headless runs do all of them)
 /reflect-config             # show configured targets
 /reflect-history            # show recent runs
 /reflect-stats              # correction rate trend + rule recidivism
