@@ -397,3 +397,32 @@ describe("applyEdits", () => {
 		assert.equal(skipped.length, 1);
 	});
 });
+
+describe("applyEdits with dollar signs in the new text", () => {
+	const content = "# Rules\n- Use unique temp files.\n- Split on newlines.\n- Keep it short.\n";
+	const rule = "- Name temp files `/tmp/build.$$` and split with `IFS=$'\\n'`.";
+
+	it("strengthen writes the text as is", () => {
+		const { result, applied } = applyEdits(content, [
+			{ type: "strengthen", old_text: "- Use unique temp files.", new_text: rule },
+		]);
+		assert.equal(applied, 1);
+		assert.equal(result, `# Rules\n${rule}\n- Split on newlines.\n- Keep it short.\n`);
+	});
+
+	it("add writes the text as is", () => {
+		const { result, applied } = applyEdits(content, [
+			{ type: "add", after_text: "- Keep it short.", new_text: rule },
+		]);
+		assert.equal(applied, 1);
+		assert.equal(result, `${content}${rule}\n`);
+	});
+
+	it("merge writes the text as is", () => {
+		const { result, applied } = applyEdits(content, [
+			{ type: "merge", merge_sources: ["- Use unique temp files.", "- Split on newlines."], new_text: rule },
+		]);
+		assert.equal(applied, 1);
+		assert.equal(result, `# Rules\n${rule}\n- Keep it short.\n`);
+	});
+});
