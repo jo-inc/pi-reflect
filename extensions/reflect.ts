@@ -835,14 +835,42 @@ export function findProtectedRanges(content: string): ProtectedRange[] {
 	return ranges.sort((a, b) => a.start - b.start);
 }
 
-function anchorInProtected(content: string, anchor: string, ranges: ProtectedRange[]): ProtectedRange | null {
-	const idx = content.indexOf(anchor);
-	if (idx === -1) return null;
-	const endIdx = idx + anchor.length;
+/** All start offsets of `anchor` in `content`. */
+function anchorOffsets(content: string, anchor: string): number[] {
+	const offsets: number[] = [];
+	if (!anchor) return offsets;
+	let from = 0;
+	while (true) {
+		const idx = content.indexOf(anchor, from);
+		if (idx === -1) break;
+		offsets.push(idx);
+		from = idx + 1;
+	}
+	return offsets;
+}
+
+function rangeCovering(offset: number, length: number, ranges: ProtectedRange[]): ProtectedRange | null {
+	const endIdx = offset + length;
 	for (const r of ranges) {
-		if (idx < r.end && endIdx > r.start) return r;
+		if (offset < r.end && endIdx > r.start) return r;
 	}
 	return null;
+}
+
+/**
+ * The protected range that covers EVERY occurrence of `anchor`, or null when the
+ * anchor also appears in editable text. A rule can be duplicated from a protected
+ * section into an open one; the open copy must stay editable.
+ */
+function anchorFullyProtected(anchor: string, offsets: number[], ranges: ProtectedRange[]): ProtectedRange | null {
+	if (!offsets.length) return null;
+	let hit: ProtectedRange | null = null;
+	for (const offset of offsets) {
+		const r = rangeCovering(offset, anchor.length, ranges);
+		if (!r) return null; // an editable occurrence exists
+		hit = hit ?? r;
+	}
+	return hit;
 }
 
 function editTouchesProtected(content: string, edit: AnalysisEdit, ranges: ProtectedRange[]): string | null {
@@ -852,30 +880,114 @@ function editTouchesProtected(content: string, edit: AnalysisEdit, ranges: Prote
 	if (edit.after_text) anchors.push(edit.after_text);
 	if (edit.merge_sources) anchors.push(...edit.merge_sources);
 	for (const a of anchors) {
-		const hit = anchorInProtected(content, a, ranges);
+		const hit = anchorFullyProtected(a, anchorOffsets(content, a), ranges);
 		if (hit) return hit.label;
 	}
 	return null;
+}
+
+/** First occurrence of `anchor` that is NOT inside a protected range, or -1. */
+function editableAnchorOffset(content: string, anchor: string, ranges: ProtectedRange[]): number {
+	for (const offset of anchorOffsets(content, anchor)) {
+		if (!rangeCovering(offset, anchor.length, ranges)) return offset;
+	}
+	return -1;
+}
+
+/** Offsets of occurrences of `anchor` that are NOT inside a protected range. */
+function editableAnchorOffsets(content: string, anchor: string, ranges: ProtectedRange[]): number[] {
+	return anchorOffsets(content, anchor).filter((offset) => !rangeCovering(offset, anchor.length, ranges));
 }
 
 function protectedIntact(result: string, ranges: ProtectedRange[]): boolean {
 	return ranges.every((r) => result.includes(r.text));
 }
 
-// --- Edit application ---
-
-/** Replace the first occurrence of search. Unlike a string replacement, "$$", "$&" and "$'" are kept as is. */
-function replaceLiteral(content: string, search: string, replacement: string): string {
-	return content.replace(search, () => replacement);
+/**
+ * Headings whose body (text up to the next heading of the same or higher level)
+ * is non-empty, keyed by heading line. Used to detect a section being emptied.
+ */
+function filledSections(content: string): Map<string, string> {
+	const lines = content.split("\n");
+	const out = new Map<string, string>();
+	for (let i = 0; i < lines.length; i++) {
+		const m = lines[i].match(/^(#{1,6})\s/);
+		if (!m) continue;
+		const level = m[1].length;
+		let j = i + 1;
+		for (; j < lines.length; j++) {
+			const h = lines[j].match(/^(#{1,6})\s/);
+			if (h && h[1].length <= level) break;
+		}
+		const body = lines.slice(i + 1, j).join("\n").trim();
+		const key = lines[i].trim();
+		if (!out.has(key)) out.set(key, body);
+	}
+	return out;
 }
+
+/**
+ * The first heading whose body was non-empty in the original file and is now
+ * completely empty, or null. Sections with a single body line are exempt: a
+ * one-rule sub-section is routinely deleted, while losing a written section
+ * body in one run is what this guards against.
+ */
+function emptiedSection(baseline: string, after: string): string | null {
+	const beforeSections = filledSections(baseline);
+	const afterSections = filledSections(after);
+	for (const [heading, body] of beforeSections) {
+		if (!body) continue;
+		const bodyLines = body.split("\n").filter((l) => l.trim().length > 0);
+		if (bodyLines.length < 2) continue;
+		if (!afterSections.has(heading)) continue; // heading itself removed, a deliberate delete
+		if (!afterSections.get(heading)) return heading;
+	}
+	return null;
+}
+
+/** Lines added and removed between two versions of a file, counted from a real diff. */
+export function countChangedLines(before: string, after: string): number {
+	const a = before.split("\n");
+	const b = after.split("\n");
+	// Trim the common prefix and suffix so the DP only sees the changed middle.
+	let start = 0;
+	while (start < a.length && start < b.length && a[start] === b[start]) start++;
+	let endA = a.length;
+	let endB = b.length;
+	while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
+	const midA = a.slice(start, endA);
+	const midB = b.slice(start, endB);
+	const n = midA.length;
+	const m = midB.length;
+	if (n === 0) return m;
+	if (m === 0) return n;
+	// Longest common subsequence length over the changed middle.
+	let prev = new Array<number>(m + 1).fill(0);
+	let cur = new Array<number>(m + 1).fill(0);
+	for (let i = 1; i <= n; i++) {
+		cur[0] = 0;
+		for (let j = 1; j <= m; j++) {
+			cur[j] = midA[i - 1] === midB[j - 1]
+				? prev[j - 1] + 1
+				: Math.max(prev[j], cur[j - 1]);
+		}
+		[prev, cur] = [cur, prev];
+	}
+	const lcs = prev[m];
+	return (n - lcs) + (m - lcs);
+}
+
+// --- Edit application ---
 
 export function applyEdits(content: string, edits: AnalysisEdit[]): EditResult {
 	let result = content;
 	let applied = 0;
 	const skipped: string[] = [];
-	const protectedRanges = findProtectedRanges(content);
 
 	for (const edit of edits) {
+		// Recompute after every applied edit: earlier edits can add or remove lines
+		// above a protected section and shift its byte offsets.
+		const protectedRanges = findProtectedRanges(result);
 		const protectedLabel = editTouchesProtected(result, edit, protectedRanges);
 		if (protectedLabel) {
 			skipped.push(`Refused edit inside protected section (${protectedLabel}): ${JSON.stringify(edit.reason ?? edit.type).slice(0, 80)}`);
@@ -885,15 +997,17 @@ export function applyEdits(content: string, edits: AnalysisEdit[]): EditResult {
 		const appliedBefore = applied;
 
 		if (edit.type === "strengthen" && edit.old_text && edit.new_text) {
-			if (!result.includes(edit.old_text)) {
+			const matches = editableAnchorOffsets(result, edit.old_text, protectedRanges);
+			if (matches.length === 0) {
 				skipped.push(`Could not find text to strengthen: "${edit.old_text.slice(0, 80)}..."`);
 				continue;
 			}
-
-			const firstIdx = result.indexOf(edit.old_text);
-			const secondIdx = result.indexOf(edit.old_text, firstIdx + 1);
-			if (secondIdx !== -1) {
+			if (matches.length > 1) {
 				skipped.push(`Ambiguous match (appears multiple times): "${edit.old_text.slice(0, 80)}..."`);
+				continue;
+			}
+			if (edit.new_text === edit.old_text) {
+				skipped.push(`Replacement text is identical to the original: "${edit.old_text.slice(0, 80)}..."`);
 				continue;
 			}
 
@@ -906,17 +1020,16 @@ export function applyEdits(content: string, edits: AnalysisEdit[]): EditResult {
 				}
 			}
 
-			result = replaceLiteral(result, edit.old_text, edit.new_text);
+			const idx = matches[0];
+			result = result.slice(0, idx) + edit.new_text + result.slice(idx + edit.old_text.length);
 			applied++;
 		} else if (edit.type === "add" && edit.new_text && edit.after_text) {
-			if (!result.includes(edit.after_text)) {
+			const matches = editableAnchorOffsets(result, edit.after_text, protectedRanges);
+			if (matches.length === 0) {
 				skipped.push(`Could not find insertion point: "${edit.after_text.slice(0, 80)}..."`);
 				continue;
 			}
-
-			const firstIdx = result.indexOf(edit.after_text);
-			const secondIdx = result.indexOf(edit.after_text, firstIdx + 1);
-			if (secondIdx !== -1) {
+			if (matches.length > 1) {
 				skipped.push(`Ambiguous insertion point (appears multiple times): "${edit.after_text.slice(0, 80)}..."`);
 				continue;
 			}
@@ -926,26 +1039,25 @@ export function applyEdits(content: string, edits: AnalysisEdit[]): EditResult {
 				continue;
 			}
 
-			result = replaceLiteral(result, edit.after_text, edit.after_text + "\n" + edit.new_text);
+			const idx = matches[0] + edit.after_text.length;
+			result = result.slice(0, idx) + "\n" + edit.new_text + result.slice(idx);
 			applied++;
 		} else if (edit.type === "remove" && edit.old_text) {
-			if (!result.includes(edit.old_text)) {
+			const matches = editableAnchorOffsets(result, edit.old_text, protectedRanges);
+			if (matches.length === 0) {
 				skipped.push(`Could not find text to remove: "${edit.old_text.slice(0, 80)}..."`);
 				continue;
 			}
-
-			const firstIdx = result.indexOf(edit.old_text);
-			const secondIdx = result.indexOf(edit.old_text, firstIdx + 1);
-			if (secondIdx !== -1) {
+			if (matches.length > 1) {
 				skipped.push(`Ambiguous match for removal (appears multiple times): "${edit.old_text.slice(0, 80)}..."`);
 				continue;
 			}
 
-			// Remove the text and any trailing blank line
-			result = result.replace(edit.old_text + "\n", "");
-			if (result.includes(edit.old_text)) {
-				result = result.replace(edit.old_text, "");
-			}
+			// Remove the text and one trailing newline, at the editable occurrence
+			const idx = matches[0];
+			const afterText = result.slice(idx + edit.old_text.length);
+			const cut = afterText.startsWith("\n") ? 1 : 0;
+			result = result.slice(0, idx) + afterText.slice(cut);
 			applied++;
 		} else if (edit.type === "merge" && edit.merge_sources && edit.merge_sources.length > 0 && edit.new_text) {
 			// Remove all source texts, then insert the consolidated new_text where the first source was
@@ -954,28 +1066,28 @@ export function applyEdits(content: string, edits: AnalysisEdit[]): EditResult {
 			let allFound = true;
 
 			for (const src of edit.merge_sources) {
-				if (!result.includes(src)) {
+				const matches = editableAnchorOffsets(result, src, protectedRanges);
+				if (matches.length === 0) {
 					skipped.push(`Merge source not found: "${src.slice(0, 80)}..."`);
 					allFound = false;
 					break;
 				}
-				const idx = result.indexOf(src);
-				if (idx < firstSourceIdx) {
-					firstSourceIdx = idx;
+				if (matches[0] < firstSourceIdx) {
+					firstSourceIdx = matches[0];
 					firstSourceText = src;
 				}
 			}
 			if (!allFound) continue;
 
-			// Replace the first source with the merged text
-			result = replaceLiteral(result, firstSourceText, edit.new_text);
-			// Remove the remaining sources
+			// Replace the first source with the merged text, then remove the rest
+			result = result.slice(0, firstSourceIdx) + edit.new_text + result.slice(firstSourceIdx + firstSourceText.length);
 			for (const src of edit.merge_sources) {
 				if (src === firstSourceText) continue;
-				result = result.replace(src + "\n", "");
-				if (result.includes(src)) {
-					result = result.replace(src, "");
-				}
+				const idx = editableAnchorOffset(result, src, protectedRanges);
+				if (idx === -1) continue;
+				const afterSrc = result.slice(idx + src.length);
+				const cut = afterSrc.startsWith("\n") ? 1 : 0;
+				result = result.slice(0, idx) + afterSrc.slice(cut);
 			}
 			applied++;
 		} else {
@@ -987,6 +1099,17 @@ export function applyEdits(content: string, edits: AnalysisEdit[]): EditResult {
 			result = before;
 			applied = appliedBefore;
 			skipped.push(`Reverted edit that altered a protected section: ${JSON.stringify(edit.reason ?? edit.type).slice(0, 80)}`);
+			continue;
+		}
+
+		// A section heading must keep its body: rules can be rewritten but not silently lost.
+		if (applied > appliedBefore) {
+			const emptied = emptiedSection(content, result);
+			if (emptied) {
+				result = before;
+				applied = appliedBefore;
+				skipped.push(`Refused edit that emptied section (${emptied}): ${JSON.stringify(edit.reason ?? edit.type).slice(0, 80)}`);
+			}
 		}
 	}
 
@@ -1171,7 +1294,9 @@ export async function resolveModelAuth(
 	}
 	if (typeof modelRegistry.getApiKey === "function") {
 		const apiKey = await modelRegistry.getApiKey(model);
-		return apiKey ? { ok: true, apiKey, headers: mergeHeaders(undefined) } : { ok: false, error: "No API key" };
+		if (!apiKey) return { ok: false, error: "No API key" };
+		const merged = mergeHeaders(undefined);
+		return merged ? { ok: true, apiKey, headers: merged } : { ok: true, apiKey };
 	}
 	return { ok: false, error: "unsupported model registry" };
 }
@@ -1325,6 +1450,7 @@ export async function runReflection(
 	let allEdits: AnalysisEdit[] = [];
 	let totalCorrectionsFound = 0;
 	let allSummaries: string[] = [];
+	let totalApplied = 0;
 
 	if (needsBatching) {
 		const batches = buildTranscriptBatches(allSessions!, batchBudget);
@@ -1370,6 +1496,7 @@ export async function runReflection(
 						fs.copyFileSync(targetPath, bkPath);
 					}
 					fs.writeFileSync(targetPath, updated, "utf-8");
+					totalApplied += applied;
 					notify(`Batch ${i + 1}: applied ${applied} edit(s)`, "info");
 				}
 			}
@@ -1461,19 +1588,10 @@ export async function runReflection(
 
 	// Apply edits
 	const backupDir = resolvePath(target.backupDir);
-	let totalApplied = 0;
 
 	if (needsBatching) {
-		// Batched: edits were already applied inline in the loop above.
-		// Count total applied from the diff.
-		const finalContent = fs.readFileSync(targetPath, "utf-8");
-		const origLines = targetContent.split("\n");
-		const finalLines = finalContent.split("\n");
-		for (let i = 0; i < Math.max(origLines.length, finalLines.length); i++) {
-			if (origLines[i] !== finalLines[i]) totalApplied++;
-		}
-		// Use edit count as applied since we tracked them per-batch
-		totalApplied = edits.length; // best estimate — individual batch applied counts were logged
+		// Batched: edits were already applied inline in the loop above and their
+		// real applied counts were accumulated in totalApplied there.
 	} else {
 		// Single batch — backup and apply
 		fs.mkdirSync(backupDir, { recursive: true });
@@ -1505,13 +1623,7 @@ export async function runReflection(
 
 	// Compute final diff
 	const finalContent = fs.readFileSync(targetPath, "utf-8");
-	const originalLines = targetContent.split("\n");
-	const resultLines = finalContent.split("\n");
-	let diffLines = 0;
-	const maxLen = Math.max(originalLines.length, resultLines.length);
-	for (let i = 0; i < maxLen; i++) {
-		if (originalLines[i] !== resultLines[i]) diffLines++;
-	}
+	const diffLines = countChangedLines(targetContent, finalContent);
 
 	notify(combinedSummary, "info");
 
