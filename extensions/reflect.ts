@@ -754,12 +754,15 @@ export function buildPromptForTarget(target: ReflectTarget, targetPath: string, 
 	if (!target.prompt) {
 		return buildReflectionPrompt(targetPath, targetContent, transcripts);
 	}
-	const fileName = path.basename(targetPath);
-	return target.prompt
-		.replace(/\{fileName\}/g, fileName)
-		.replace(/\{targetContent\}/g, targetContent)
-		.replace(/\{transcripts\}/g, transcripts)
-		.replace(/\{context\}/g, context ?? "");
+	const values: Record<string, string> = {
+		fileName: path.basename(targetPath),
+		targetContent,
+		transcripts,
+		context: context ?? "",
+	};
+	// One pass with a replacer function: inserted text is used as is, so "$&" or "$'"
+	// in a transcript is not a replacement pattern and "{context}" is not filled again.
+	return target.prompt.replace(/\{(fileName|targetContent|transcripts|context)\}/g, (_match, key: string) => values[key]);
 }
 
 // --- Protected sections ---
@@ -861,6 +864,11 @@ function protectedIntact(result: string, ranges: ProtectedRange[]): boolean {
 
 // --- Edit application ---
 
+/** Replace the first occurrence of search. Unlike a string replacement, "$$", "$&" and "$'" are kept as is. */
+function replaceLiteral(content: string, search: string, replacement: string): string {
+	return content.replace(search, () => replacement);
+}
+
 export function applyEdits(content: string, edits: AnalysisEdit[]): EditResult {
 	let result = content;
 	let applied = 0;
@@ -898,7 +906,7 @@ export function applyEdits(content: string, edits: AnalysisEdit[]): EditResult {
 				}
 			}
 
-			result = result.replace(edit.old_text, edit.new_text);
+			result = replaceLiteral(result, edit.old_text, edit.new_text);
 			applied++;
 		} else if (edit.type === "add" && edit.new_text && edit.after_text) {
 			if (!result.includes(edit.after_text)) {
@@ -918,7 +926,7 @@ export function applyEdits(content: string, edits: AnalysisEdit[]): EditResult {
 				continue;
 			}
 
-			result = result.replace(edit.after_text, edit.after_text + "\n" + edit.new_text);
+			result = replaceLiteral(result, edit.after_text, edit.after_text + "\n" + edit.new_text);
 			applied++;
 		} else if (edit.type === "remove" && edit.old_text) {
 			if (!result.includes(edit.old_text)) {
@@ -960,7 +968,7 @@ export function applyEdits(content: string, edits: AnalysisEdit[]): EditResult {
 			if (!allFound) continue;
 
 			// Replace the first source with the merged text
-			result = result.replace(firstSourceText, edit.new_text);
+			result = replaceLiteral(result, firstSourceText, edit.new_text);
 			// Remove the remaining sources
 			for (const src of edit.merge_sources) {
 				if (src === firstSourceText) continue;

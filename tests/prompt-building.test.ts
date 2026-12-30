@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import * as assert from "node:assert/strict";
-import { buildReflectionPrompt } from "../extensions/reflect.js";
+import { buildPromptForTarget, buildReflectionPrompt, DEFAULT_TARGET } from "../extensions/reflect.js";
 import { SAMPLE_AGENTS_MD } from "./helpers.js";
 
 describe("buildReflectionPrompt", () => {
@@ -73,5 +73,34 @@ describe("buildReflectionPrompt", () => {
 		assert.ok(prompt.includes('"patterns_not_added"'));
 		assert.ok(prompt.includes('"summary"'));
 		assert.ok(prompt.includes('"reason"'));
+	});
+});
+
+describe("buildPromptForTarget with a custom prompt", () => {
+	const target = {
+		...DEFAULT_TARGET,
+		prompt: "File {fileName}\n<target>{targetContent}</target>\n<transcripts>{transcripts}</transcripts>\n<context>{context}</context>",
+	};
+
+	it("inserts shell text with dollar signs unchanged", () => {
+		const content = "- Name temp files `/tmp/build.$$`\n- Split lines with `IFS=$'\\n'`";
+		const transcripts = "**USER:** use sed 's/x/[$&]/' and $` here";
+		const prompt = buildPromptForTarget(target, "/a/AGENTS.md", content, transcripts, "cost: $$5");
+		assert.equal(
+			prompt,
+			`File AGENTS.md\n<target>${content}</target>\n<transcripts>${transcripts}</transcripts>\n<context>cost: $$5</context>`,
+		);
+	});
+
+	it("does not fill placeholders that appear inside the inserted text", () => {
+		const transcripts = "**USER:** the {context} placeholder is empty";
+		const prompt = buildPromptForTarget(target, "/a/AGENTS.md", "rules", transcripts, "daily log");
+		assert.ok(prompt.includes(`<transcripts>${transcripts}</transcripts>`));
+		assert.ok(prompt.endsWith("<context>daily log</context>"));
+	});
+
+	it("fills every occurrence and leaves missing context empty", () => {
+		const prompt = buildPromptForTarget({ ...target, prompt: "{fileName} {fileName} [{context}]" }, "/a/SOUL.md", "x", "y");
+		assert.equal(prompt, "SOUL.md SOUL.md []");
 	});
 });
