@@ -51,6 +51,10 @@ export interface ReflectTarget {
 	 *  Multiple sources are concatenated with --- separators. */
 	transcriptSource?: TranscriptSource;
 	transcripts?: ContextSource[];
+	/** Reasoning effort passed to the model (e.g. "low", "medium", "high"). When omitted the
+	 *  model's own default applies, except for models that cannot disable thinking: pass
+	 *  "low" for those (e.g. zai/glm-5.x rejects a disabled-thinking request). */
+	reasoning?: string;
 	/** Custom prompt template. Use {fileName}, {targetContent}, {transcripts}, {context} as placeholders.
 	 *  If omitted, uses the default correction-pattern prompt. */
 	prompt?: string;
@@ -1217,6 +1221,7 @@ async function analyzeTranscriptBatch(
 	notify: NotifyFn,
 	completeFn: (model: any, request: any, options: any) => Promise<any>,
 	anchorFailures: string[] = [],
+	reasoning?: string,
 ): Promise<AnalysisResult | null> {
 	const prompt = buildPromptForTarget(target, targetPath, targetContent, transcripts, context)
 		+ (anchorFailures.length > 0
@@ -1235,7 +1240,7 @@ async function analyzeTranscriptBatch(
 			},
 		],
 		tools: [reflectAnalysisTool],
-	}, { apiKey, headers, maxTokens: 16384 });
+	}, { apiKey, headers, maxTokens: 16384, ...(reasoning ? { reasoning } : {}) });
 
 	if (response.stopReason === "error") {
 		notify(`LLM error: ${response.errorMessage ?? 'unknown'}`, "error");
@@ -1303,6 +1308,9 @@ export async function resolveModelAuth(
 
 export interface RunReflectionDeps {
 	completeSimple: (model: any, request: any, options: any) => Promise<any>;
+	/** Streams through the session's ModelRegistry so extension-registered providers and
+	 *  models.json providers resolve through the same runtime as normal chat. */
+	streamSimple?: (model: any, request: any, options: any) => Promise<any>;
 	getModel: (provider: string, modelId: string) => any;
 	collectTranscriptsFn?: (lookbackDays: number, maxBytes: number) => Promise<TranscriptResult>;
 	collectTranscriptsFromCommandFn?: (command: string, lookbackDays: number, maxBytes: number) => Promise<TranscriptResult>;
@@ -1407,12 +1415,16 @@ export async function runReflection(
 		headers = options.currentModelHeaders;
 		modelLabel = `${model.provider}/${model.id}`;
 	} else {
-		const getModelFn = deps?.getModel ?? (await import("@earendil-works/pi-ai/compat")).getModel;
 		const [provider, modelId] = target.model.split("/", 2);
-		model = getModelFn(provider as any, modelId as any);
-
+		const getModelFallback = async (provider: string, modelId: string) => {
+			const fn = deps?.getModel ?? (await import("@earendil-works/pi-ai/compat")).getModel;
+			return fn(provider as any, modelId as any);
+		};
+		// Resolve through the registry first: extension-registered and models.json providers only
+		// exist there, never in the built-in compat catalog.
+		model = modelRegistry?.find?.(provider, modelId);
 		if (!model) {
-			model = modelRegistry?.find(provider, modelId);
+			model = await getModelFallback(provider, modelId);
 		}
 		if (!model) {
 			notify(`Model not found: ${target.model}`, "error");
@@ -1439,8 +1451,24 @@ export async function runReflection(
 		}
 	}
 
-	// Build batches and call LLM
-	const completeFn = deps?.completeSimple ?? (await import("@earendil-works/pi-ai/compat")).completeSimple;
+	// Build batches and call LLM. Prefer the registry's streamSimple: it resolves through the
+	// session's ModelRuntime, so extension-registered providers and models.json providers (and
+	// their auth) work. Fall back to compat.completeSimple only on pi versions that lack it.
+	const registryStreamSimple = modelRegistry?.streamSimple;
+	const reasoning = target.reasoning;
+	let compatModule: any = null;
+	let completeFn: (model: any, request: any, options: any) => Promise<any>;
+	if (deps?.completeSimple) {
+		completeFn = deps.completeSimple;
+	} else if (typeof registryStreamSimple === "function") {
+		completeFn = async (m: any, request: any, options: any) => {
+			const stream = registryStreamSimple.call(modelRegistry, m, request, options);
+			return typeof stream?.result === "function" ? await stream.result() : await stream;
+		};
+	} else {
+		compatModule = await import("@earendil-works/pi-ai/compat");
+		completeFn = compatModule.completeSimple;
+	}
 
 	// Determine if we need multiple batches
 	// Reserve space for target file, system prompt, tool schema, and context
@@ -1464,7 +1492,7 @@ export async function runReflection(
 
 			let result = await analyzeTranscriptBatch(
 				target, targetPath, currentContent, batchTranscripts, context,
-				model, apiKey!, headers, modelLabel, notify, completeFn,
+				model, apiKey!, headers, modelLabel, notify, completeFn, [], reasoning,
 			);
 
 			if (!result) continue;
@@ -1474,7 +1502,7 @@ export async function runReflection(
 				notify(`Batch ${i + 1}: retrying ${result.edits.length} edit(s) with exact target-file anchors.`, "warning");
 				const retry = await analyzeTranscriptBatch(
 					target, targetPath, currentContent, batchTranscripts, context,
-					model, apiKey!, headers, modelLabel, notify, completeFn, firstAttempt.skipped,
+					model, apiKey!, headers, modelLabel, notify, completeFn, firstAttempt.skipped, reasoning,
 				);
 				if (retry) result = retry;
 			}
@@ -1505,7 +1533,7 @@ export async function runReflection(
 		notify(`Analyzing with ${modelLabel}...`, "info");
 		let result = await analyzeTranscriptBatch(
 			target, targetPath, targetContent, transcripts, context,
-			model, apiKey!, headers, modelLabel, notify, completeFn,
+			model, apiKey!, headers, modelLabel, notify, completeFn, [], reasoning,
 		);
 		if (!result) return null;
 
@@ -1517,7 +1545,7 @@ export async function runReflection(
 			notify(`Retrying ${result.edits.length} edit(s) with exact target-file anchors.`, "warning");
 			const retry = await analyzeTranscriptBatch(
 				target, targetPath, targetContent, transcripts, context,
-				model, apiKey!, headers, modelLabel, notify, completeFn, firstAttempt.skipped,
+				model, apiKey!, headers, modelLabel, notify, completeFn, firstAttempt.skipped, reasoning,
 			);
 			if (retry) result = retry;
 		}

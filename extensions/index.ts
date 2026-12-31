@@ -483,12 +483,15 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			// Resolve model for cost estimation
-			const { getModel } = await import("@earendil-works/pi-ai/compat");
+			// Resolve model for cost estimation — registry first so extension and
+			// models.json providers resolve too.
 			const target0 = plan[0].target;
 			const [provider, modelId] = target0.model.split("/", 2);
-			let model = getModel(provider as any, modelId as any);
-			if (!model) { model = modelRegistryRef?.find(provider, modelId); }
+			let model = modelRegistryRef?.find(provider, modelId);
+			if (!model) {
+				const { getModel } = await import("@earendil-works/pi-ai/compat");
+				model = getModel(provider as any, modelId as any);
+			}
 
 			const totalCalls = plan.reduce((s, p) => s + p.dates.length, 0);
 			const estInputTokensPerCall = 150_000;
