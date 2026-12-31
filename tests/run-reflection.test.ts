@@ -390,3 +390,100 @@ describe("runReflection", () => {
 		assert.ok(notifications.some(n => n.msg.includes("Analyzing with")));
 	});
 });
+
+describe("runReflection — extension providers, registry streaming, reasoning", () => {
+	it("resolves a registry-only (extension) model before the compat catalog", async () => {
+		const fp = path.join(tmpDir, "AGENTS.md");
+		fs.writeFileSync(fp, SAMPLE_AGENTS_MD);
+		const target = makeTarget({ path: fp, model: "claude-bridge/claude-sonnet-4-5" });
+		const llmResponse = makeLlmResponse([], 0, "Clean.");
+
+		let getModelCalled = false;
+		let seenModel: any;
+		const deps: RunReflectionDeps = {
+			completeSimple: async (m: any) => { seenModel = m; return { content: [{ type: "text", text: llmResponse }] }; },
+			getModel: () => { getModelCalled = true; return null; },
+			collectTranscriptsFn: async () => ({ transcripts: "### Session: s\n\n**USER:** hi", sessionCount: 1, includedCount: 1 }),
+		};
+		const registry = {
+			find: (p: string, id: string) => (p === "claude-bridge" ? { provider: p, id } : undefined),
+			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: undefined }),
+		};
+
+		const result = await runReflection(target, registry, notify, deps);
+		assert.notEqual(result, null);
+		assert.equal(getModelCalled, false, "registry model should win before compat catalog");
+		assert.deepEqual({ p: seenModel.provider, i: seenModel.id }, { p: "claude-bridge", i: "claude-sonnet-4-5" });
+	});
+
+	it("uses the registry streamSimple path when the registry provides it", async () => {
+		const fp = path.join(tmpDir, "AGENTS.md");
+		fs.writeFileSync(fp, SAMPLE_AGENTS_MD);
+		const target = makeTarget({ path: fp });
+		const llmResponse = makeLlmResponse([], 0, "Clean.");
+
+		let streamSimpleCalled = false;
+		const registry = {
+			find: () => ({ provider: "ext", id: "m" }),
+			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: undefined }),
+			streamSimple: () => {
+				streamSimpleCalled = true;
+				return { result: async () => ({ content: [{ type: "text", text: llmResponse }] }) };
+			},
+		};
+		const deps: RunReflectionDeps = {
+			getModel: () => null,
+			collectTranscriptsFn: async () => ({ transcripts: "### Session: s\n\n**USER:** hi", sessionCount: 1, includedCount: 1 }),
+		};
+
+		const result = await runReflection(target, registry, notify, deps);
+		assert.notEqual(result, null);
+		assert.ok(streamSimpleCalled, "should stream through the registry");
+	});
+
+	it("passes target.reasoning through to the model request", async () => {
+		const fp = path.join(tmpDir, "AGENTS.md");
+		fs.writeFileSync(fp, SAMPLE_AGENTS_MD);
+		const target = makeTarget({ path: fp, model: "zai/glm-5.3", reasoning: "low" as any });
+		const llmResponse = makeLlmResponse([], 0, "Clean.");
+
+		let seenOptions: any;
+		const deps: RunReflectionDeps = {
+			completeSimple: async (_m: any, _req: any, opts: any) => {
+				seenOptions = opts;
+				return { content: [{ type: "text", text: llmResponse }] };
+			},
+			getModel: () => ({ provider: "zai", id: "glm-5.3" }),
+			collectTranscriptsFn: async () => ({ transcripts: "### Session: s\n\n**USER:** hi", sessionCount: 1, includedCount: 1 }),
+		};
+		const registry = {
+			find: () => ({ provider: "zai", id: "glm-5.3" }),
+			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: undefined }),
+		};
+
+		const result = await runReflection(target, registry, notify, deps);
+		assert.notEqual(result, null);
+		assert.equal(seenOptions.reasoning, "low");
+	});
+
+	it("omits reasoning when the target does not set it", async () => {
+		const fp = path.join(tmpDir, "AGENTS.md");
+		fs.writeFileSync(fp, SAMPLE_AGENTS_MD);
+		const target = makeTarget({ path: fp });
+		const llmResponse = makeLlmResponse([], 0, "Clean.");
+
+		let sawReasoningKey = false;
+		const deps: RunReflectionDeps = {
+			completeSimple: async (_m: any, _req: any, opts: any) => {
+				sawReasoningKey = Object.prototype.hasOwnProperty.call(opts, "reasoning");
+				return { content: [{ type: "text", text: llmResponse }] };
+			},
+			getModel: () => ({ provider: "test", id: "test-model" }),
+			collectTranscriptsFn: async () => ({ transcripts: "### Session: s\n\n**USER:** hi", sessionCount: 1, includedCount: 1 }),
+		};
+
+		const result = await runReflection(target, makeModelRegistry(), notify, deps);
+		assert.notEqual(result, null);
+		assert.equal(sawReasoningKey, false);
+	});
+});
